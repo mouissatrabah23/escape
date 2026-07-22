@@ -43,7 +43,17 @@ ALGERIA_BBOX = {
 
 # VIIRS textual confidence -> numeric score used for filtering/storage
 FIRMS_CONFIDENCE_MAP = {"l": 0.3, "n": 0.6, "h": 0.9}
-FIRMS_MIN_CONFIDENCE = 0.6   # discard "low" confidence detections (likely noise)
+FIRMS_MIN_CONFIDENCE = 0.6   # floor to even track a detection (discards "low"/noise)
+
+# Detections at or above this confidence auto-activate (citizen-facing,
+# triggers proactive alerts) immediately, matching NASA's own guidance that
+# "high" confidence has a low false-alarm rate. Anything between
+# FIRMS_MIN_CONFIDENCE and this threshold ("nominal") is common for real
+# fires AND for persistent false positives (urban/industrial heat sources,
+# gas flares) alike — VIIRS confidence alone can't tell them apart — so
+# those land in PENDING for admin review via /confirm_incident instead of
+# being shown to citizens automatically.
+FIRMS_AUTO_ACTIVATE_CONFIDENCE = 0.9
 
 # Distance (km) below which two FIRMS detections are considered the same
 # ongoing incident rather than a brand-new one.
@@ -55,6 +65,14 @@ FIRMS_SYNC_INTERVAL_MINUTES = 15
 # Radius around a freshly detected/updated incident within which registered
 # users are proactively pushed an evacuation alert.
 ALERT_RADIUS_KM = 10.0
+
+# A NASA_FIRMS-sourced incident not re-confirmed by a fresh hotspot detection
+# within this many hours is auto-resolved. A real, still-burning fire keeps
+# generating new detections across satellite passes; a single stale reading
+# with no follow-up is far more likely to have been a transient false
+# positive (urban/industrial heat source, sensor noise) than an active fire.
+# Citizen-reported incidents are exempt — they aren't tied to satellite revisit.
+INCIDENT_STALENESS_HOURS = 6.0
 
 # --------------------------------------------------------------------------- #
 # Open-Meteo (weather / wind)

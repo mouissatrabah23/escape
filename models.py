@@ -33,6 +33,11 @@ class FireSource(str, enum.Enum):
 
 
 class IncidentStatus(str, enum.Enum):
+    # Nominal/low-confidence NASA_FIRMS detections land here first — not
+    # shown to citizens and no proactive alerts sent — until an admin
+    # confirms them or they age out unconfirmed. High-confidence FIRMS
+    # detections and citizen/admin-simulated fires go straight to ACTIVE.
+    PENDING = "pending"
     ACTIVE = "active"
     CONTAINED = "contained"
     RESOLVED = "resolved"

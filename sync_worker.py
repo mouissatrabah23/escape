@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import io
 import logging
+from datetime import timedelta
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -16,7 +17,7 @@ from sqlalchemy import select
 import bot as bot_module
 import config
 import hazard_engine
-from models import FireSource, Incident, IncidentStatus, User, async_session
+from models import FireSource, Incident, IncidentStatus, User, async_session, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -74,38 +75,113 @@ async def fetch_firms_hotspots() -> list[dict]:
 
 
 async def _register_new_incidents(hotspots: list[dict]) -> list[Incident]:
-    """Insert hotspots that aren't already covered by an active incident nearby."""
-    new_incidents: list[Incident] = []
+    """
+    Insert hotspots that aren't already tracked (ACTIVE or PENDING) nearby.
+    A hotspot matching an existing tracked incident reconfirms it (refreshes
+    updated_at, raises confidence if the new reading is stronger) instead of
+    being silently dropped — reconfirmation is what keeps a genuinely
+    still-burning fire from being auto-expired by the staleness check.
+
+    New detections are two-tiered on arrival:
+      - confidence >= FIRMS_AUTO_ACTIVATE_CONFIDENCE ("high"): ACTIVE
+        immediately — citizen-facing, triggers proactive alerts.
+      - otherwise ("nominal"): PENDING — stored and tracked, but invisible
+        to citizens and silent until an admin confirms it via
+        /confirm_incident. Nominal confidence is common for both real fires
+        and persistent false positives (urban/industrial heat sources), and
+        VIIRS confidence alone can't tell them apart.
+
+    A PENDING incident reconfirmed on a later pass at high confidence is
+    auto-promoted to ACTIVE right here — a nominal detection that later
+    reads "high" is a real, worsening signal, not something that should sit
+    waiting on an admin who might not be watching /pending_fires.
+
+    Returns the incidents that ended up ACTIVE this pass — newly created
+    ones and PENDING ones just auto-promoted — i.e. everything that needs
+    a proactive alert sent out.
+    """
+    newly_active: list[Incident] = []
+    newly_pending_count = 0
     async with async_session() as session:
-        result = await session.execute(select(Incident).where(Incident.status == IncidentStatus.ACTIVE))
-        active_incidents = result.scalars().all()
+        result = await session.execute(
+            select(Incident).where(Incident.status.in_([IncidentStatus.ACTIVE, IncidentStatus.PENDING]))
+        )
+        tracked_incidents = result.scalars().all()
 
         for spot in hotspots:
-            already_known = any(
-                hazard_engine.distance_km(spot["lat"], spot["lon"], inc.latitude, inc.longitude)
-                <= config.INCIDENT_DEDUP_RADIUS_KM
-                for inc in active_incidents
+            match = next(
+                (
+                    inc for inc in tracked_incidents
+                    if hazard_engine.distance_km(spot["lat"], spot["lon"], inc.latitude, inc.longitude)
+                    <= config.INCIDENT_DEDUP_RADIUS_KM
+                ),
+                None,
             )
-            if already_known:
+            if match is not None:
+                match.updated_at = utcnow()
+                match.confidence_score = max(match.confidence_score, spot["confidence"])
+                if match.status == IncidentStatus.PENDING and match.confidence_score >= config.FIRMS_AUTO_ACTIVATE_CONFIDENCE:
+                    match.status = IncidentStatus.ACTIVE
+                    newly_active.append(match)
+                    logger.info("Auto-promoted incident #%s PENDING -> ACTIVE on reconfirmed high confidence", match.incident_id)
                 continue
 
+            status = (
+                IncidentStatus.ACTIVE
+                if spot["confidence"] >= config.FIRMS_AUTO_ACTIVATE_CONFIDENCE
+                else IncidentStatus.PENDING
+            )
             incident = Incident(
                 latitude=spot["lat"],
                 longitude=spot["lon"],
                 confidence_score=spot["confidence"],
                 fire_source=FireSource.NASA_FIRMS,
-                status=IncidentStatus.ACTIVE,
+                status=status,
             )
             session.add(incident)
-            active_incidents.append(incident)  # prevent duplicate inserts within the same batch
-            new_incidents.append(incident)
+            tracked_incidents.append(incident)  # prevent duplicate inserts within the same batch
+            if status == IncidentStatus.ACTIVE:
+                newly_active.append(incident)
+            else:
+                newly_pending_count += 1
 
-        if new_incidents:
+        await session.commit()
+        for incident in newly_active:
+            await session.refresh(incident)
+
+    if newly_pending_count:
+        logger.info(
+            "%d detection(s) held as PENDING (nominal confidence) awaiting admin confirmation",
+            newly_pending_count,
+        )
+    return newly_active
+
+
+async def _expire_stale_incidents() -> int:
+    """
+    Auto-resolve NASA_FIRMS-sourced ACTIVE/PENDING incidents that haven't
+    been reconfirmed by a fresh hotspot detection within
+    INCIDENT_STALENESS_HOURS. Citizen-reported incidents are left untouched —
+    they don't depend on satellite revisit and stay under human/admin control.
+    """
+    # SQLite drops tzinfo on read-back (values are UTC, just unlabeled); an
+    # aware cutoff bound into the WHERE clause would serialize with a
+    # different ISO format and silently mis-compare against stored rows.
+    cutoff = (utcnow() - timedelta(hours=config.INCIDENT_STALENESS_HOURS)).replace(tzinfo=None)
+    async with async_session() as session:
+        result = await session.execute(
+            select(Incident).where(
+                Incident.status.in_([IncidentStatus.ACTIVE, IncidentStatus.PENDING]),
+                Incident.fire_source == FireSource.NASA_FIRMS,
+                Incident.updated_at < cutoff,
+            )
+        )
+        stale = result.scalars().all()
+        for incident in stale:
+            incident.status = IncidentStatus.RESOLVED
+        if stale:
             await session.commit()
-            for incident in new_incidents:
-                await session.refresh(incident)
-
-    return new_incidents
+    return len(stale)
 
 
 async def _alert_nearby_users(bot, incident: Incident) -> None:
@@ -132,15 +208,23 @@ async def _alert_nearby_users(bot, incident: Incident) -> None:
 
 
 async def sync_firms_hotspots(bot) -> None:
-    """One full FIRMS sync pass: fetch, dedupe, register, alert."""
+    """One full FIRMS sync pass: fetch, dedupe/reconfirm, expire stale, register, alert."""
     logger.info("Starting NASA FIRMS sync pass")
     hotspots = await fetch_firms_hotspots()
-    if not hotspots:
-        logger.info("No qualifying hotspots returned this cycle")
-        return
 
-    new_incidents = await _register_new_incidents(hotspots)
-    logger.info("Registered %d new incident(s) from %d hotspot(s)", len(new_incidents), len(hotspots))
+    new_incidents: list[Incident] = []
+    if hotspots:
+        new_incidents = await _register_new_incidents(hotspots)
+        logger.info("Registered %d new incident(s) from %d hotspot(s)", len(new_incidents), len(hotspots))
+    else:
+        logger.info("No qualifying hotspots returned this cycle")
+
+    expired_count = await _expire_stale_incidents()
+    if expired_count:
+        logger.info(
+            "Auto-resolved %d incident(s) not reconfirmed within %.0fh",
+            expired_count, config.INCIDENT_STALENESS_HOURS,
+        )
 
     for incident in new_incidents:
         await _alert_nearby_users(bot, incident)

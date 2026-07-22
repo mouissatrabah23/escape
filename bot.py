@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import html
 import logging
+from datetime import timedelta
 
 from aiogram import Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -115,7 +116,18 @@ async def _update_user_location(
 
 
 async def _find_nearby_active_incident(lat: float, lon: float, radius_km: float) -> Incident | None:
-    """Return the closest active incident within radius_km, or None."""
+    """
+    Return the closest active incident within radius_km, or None.
+
+    Defense in depth: a NASA_FIRMS-sourced incident not reconfirmed within
+    INCIDENT_STALENESS_HOURS is ignored here even if the background sync
+    worker hasn't gotten around to formally resolving it yet — a citizen
+    must never be told to evacuate because of a stale, un-reconfirmed
+    satellite reading.
+    """
+    # SQLite drops tzinfo on read-back (values are UTC, just unlabeled), so the
+    # cutoff must be naive too or this comparison raises/mis-sorts silently.
+    staleness_cutoff = (utcnow() - timedelta(hours=config.INCIDENT_STALENESS_HOURS)).replace(tzinfo=None)
     async with async_session() as session:
         result = await session.execute(select(Incident).where(Incident.status == IncidentStatus.ACTIVE))
         incidents = result.scalars().all()
@@ -123,6 +135,8 @@ async def _find_nearby_active_incident(lat: float, lon: float, radius_km: float)
     nearest: Incident | None = None
     nearest_dist = float("inf")
     for incident in incidents:
+        if incident.fire_source == FireSource.NASA_FIRMS and incident.updated_at < staleness_cutoff:
+            continue
         dist = hazard_engine.distance_km(lat, lon, incident.latitude, incident.longitude)
         if dist <= radius_km and dist < nearest_dist:
             nearest = incident
@@ -286,8 +300,7 @@ async def handle_evacuate(message: Message) -> None:
 @router.message(Command("simulate_fire"))
 async def handle_simulate_fire(message: Message, command: CommandObject) -> None:
     user = await _get_or_create_user(message.from_user.id)
-    is_admin = user.role == UserRole.ADMIN or message.from_user.id in config.ADMIN_TELEGRAM_IDS
-    if not is_admin:
+    if not _is_admin(user, message.from_user.id):
         await message.answer("⛔ هذا الأمر مخصص للمشرفين فقط.")
         return
 
@@ -347,6 +360,96 @@ async def handle_simulate_fire(message: Message, command: CommandObject) -> None
     await _run_evacuation_flow(message, user, incident)
 
 
+def _is_admin(user: User, telegram_id: int) -> bool:
+    return user.role == UserRole.ADMIN or telegram_id in config.ADMIN_TELEGRAM_IDS
+
+
+@router.message(Command("pending_fires"))
+async def handle_pending_fires(message: Message) -> None:
+    user = await _get_or_create_user(message.from_user.id)
+    if not _is_admin(user, message.from_user.id):
+        await message.answer("⛔ هذا الأمر مخصص للمشرفين فقط.")
+        return
+
+    async with async_session() as session:
+        result = await session.execute(
+            select(Incident)
+            .where(Incident.status == IncidentStatus.PENDING)
+            .order_by(Incident.confidence_score.desc())
+            .limit(20)
+        )
+        pending = result.scalars().all()
+
+    if not pending:
+        await message.answer("✅ لا توجد بؤر حرارية بانتظار المراجعة حالياً.")
+        return
+
+    lines = [f"<b>بؤر حرارية بانتظار التأكيد ({len(pending)}):</b>"]
+    for inc in pending:
+        lines.append(
+            f"- #<code>{inc.incident_id}</code> ({inc.latitude:.3f}, {inc.longitude:.3f}) "
+            f"ثقة {inc.confidence_score:.0%} — آخر رصد: {inc.updated_at:%H:%M}"
+        )
+    lines.append(
+        "\nاستخدم <code>/confirm_incident ID</code> لتفعيل الإنذار، أو "
+        "<code>/dismiss_incident ID</code> لرفضه كإنذار كاذب."
+    )
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("confirm_incident"))
+async def handle_confirm_incident(message: Message, command: CommandObject) -> None:
+    user = await _get_or_create_user(message.from_user.id)
+    if not _is_admin(user, message.from_user.id):
+        await message.answer("⛔ هذا الأمر مخصص للمشرفين فقط.")
+        return
+
+    if not command.args or not command.args.strip().isdigit():
+        await message.answer("الاستخدام: <code>/confirm_incident ID</code>")
+        return
+
+    incident_id = int(command.args.strip())
+    async with async_session() as session:
+        result = await session.execute(select(Incident).where(Incident.incident_id == incident_id))
+        incident = result.scalar_one_or_none()
+        if incident is None or incident.status != IncidentStatus.PENDING:
+            await message.answer("⚠️ لا توجد حادثة بهذا الرقم بانتظار المراجعة.")
+            return
+        incident.status = IncidentStatus.ACTIVE
+        await session.commit()
+        await session.refresh(incident)
+
+    await message.answer(f"✅ تم تأكيد الحادثة #<code>{incident.incident_id}</code> — سيتم تنبيه المواطنين القريبين الآن.")
+
+    from sync_worker import _alert_nearby_users  # local import avoids a circular import at module load time
+    bot_instance = message.bot
+    await _alert_nearby_users(bot_instance, incident)
+
+
+@router.message(Command("dismiss_incident"))
+async def handle_dismiss_incident(message: Message, command: CommandObject) -> None:
+    user = await _get_or_create_user(message.from_user.id)
+    if not _is_admin(user, message.from_user.id):
+        await message.answer("⛔ هذا الأمر مخصص للمشرفين فقط.")
+        return
+
+    if not command.args or not command.args.strip().isdigit():
+        await message.answer("الاستخدام: <code>/dismiss_incident ID</code>")
+        return
+
+    incident_id = int(command.args.strip())
+    async with async_session() as session:
+        result = await session.execute(select(Incident).where(Incident.incident_id == incident_id))
+        incident = result.scalar_one_or_none()
+        if incident is None or incident.status != IncidentStatus.PENDING:
+            await message.answer("⚠️ لا توجد حادثة بهذا الرقم بانتظار المراجعة.")
+            return
+        incident.status = IncidentStatus.RESOLVED
+        await session.commit()
+
+    await message.answer(f"🗑️ تم رفض الحادثة #<code>{incident_id}</code> كإنذار كاذب.")
+
+
 @router.message(Command("help"))
 async def handle_help(message: Message) -> None:
     await message.answer(
@@ -354,7 +457,10 @@ async def handle_help(message: Message) -> None:
         "/start - بدء استخدام البوت\n"
         f'"{SHARE_LOCATION_TEXT}" - تسجيل موقعك الحالي\n'
         f'/evacuate أو "{EVACUATE_TRIGGER_TEXT}" - طلب مسار إخلاء آمن فوري\n'
-        "/simulate_fire lat long wind_speed wind_deg - محاكاة حريق (للمشرفين فقط)"
+        "/simulate_fire lat long wind_speed wind_deg - محاكاة حريق (للمشرفين فقط)\n"
+        "/pending_fires - عرض البؤر الحرارية بانتظار المراجعة (للمشرفين فقط)\n"
+        "/confirm_incident ID - تأكيد حادثة وتفعيل الإنذار (للمشرفين فقط)\n"
+        "/dismiss_incident ID - رفض حادثة كإنذار كاذب (للمشرفين فقط)"
         + _format_emergency_contacts(),
     )
 
